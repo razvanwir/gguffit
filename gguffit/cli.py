@@ -1,0 +1,291 @@
+"""Command line interface for gguffit."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from . import __version__
+from .calc import (
+    GIB,
+    KV_BYTES_PER_ELEM,
+    STANDARD_CONTEXTS,
+    ModelShape,
+    gib,
+    kv_cache_bytes,
+    max_context,
+    parse_params,
+    preset_shape,
+    recommended_num_ctx,
+    weights_bytes_from_params,
+    FILE_TYPE_NAMES,
+)
+from .gguf import GGUFError, parse_gguf
+
+DEFAULT_OVERHEAD_GIB = 0.5
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="gguffit",
+        description="Estimate how much VRAM a GGUF/Ollama model needs, "
+        "and what context length fits your GPU.",
+    )
+    parser.add_argument(
+        "model",
+        nargs="?",
+        help="path to a .gguf file (omit to estimate from --params/--quant)",
+    )
+    parser.add_argument(
+        "--params",
+        help="parameter count without a file, e.g. 8b, 7.6b, 800m",
+    )
+    parser.add_argument(
+        "--quant",
+        default="q4_k_m",
+        help="quantization for the --params estimate (default: q4_k_m)",
+    )
+    parser.add_argument(
+        "--vram",
+        type=float,
+        metavar="GIB",
+        help="VRAM budget in GiB, e.g. 12 for a 12 GB card",
+    )
+    parser.add_argument(
+        "--kv-type",
+        choices=sorted(KV_BYTES_PER_ELEM),
+        default="f16",
+        help="KV cache type used for the max-context recommendation "
+        "(default: f16, Ollama's default; q8_0/q4_0 need "
+        "OLLAMA_KV_CACHE_TYPE set)",
+    )
+    parser.add_argument(
+        "--contexts",
+        help="comma-separated context lengths for the table "
+        "(default: 2048,4096,8192,16384,32768,65536,131072)",
+    )
+    parser.add_argument(
+        "--overhead",
+        type=float,
+        default=DEFAULT_OVERHEAD_GIB,
+        metavar="GIB",
+        help="extra VRAM reserved for CUDA context and compute buffers "
+        f"(default: {DEFAULT_OVERHEAD_GIB} GiB)",
+    )
+    parser.add_argument("--layers", type=int, help="override layer (block) count")
+    parser.add_argument("--kv-heads", type=int, help="override KV head count")
+    parser.add_argument("--head-dim", type=int, help="override head dimension")
+    parser.add_argument("--json", action="store_true", help="print JSON instead")
+    parser.add_argument(
+        "--version", action="version", version=f"gguffit {__version__}"
+    )
+    return parser
+
+
+def shape_from_gguf(info, args):
+    layers = args.layers or info.arch_value("block_count")
+    kv_heads = args.kv_heads or info.arch_value("attention.head_count_kv")
+    head_count = info.arch_value("attention.head_count")
+    embedding = info.arch_value("embedding_length")
+    head_dim = args.head_dim or info.arch_value("attention.key_length")
+    value_dim = info.arch_value("attention.value_length")
+    if not head_dim and embedding and head_count:
+        head_dim = embedding // head_count
+    missing = []
+    if not layers:
+        missing.append("block_count (--layers)")
+    if not kv_heads:
+        missing.append("attention.head_count_kv (--kv-heads)")
+    if not head_dim:
+        missing.append("attention.key_length / embedding_length (--head-dim)")
+    if missing:
+        raise GGUFError(
+            "metadata is missing what the KV cache estimate needs: "
+            + ", ".join(missing)
+            + ". Pass the overrides manually."
+        )
+    return ModelShape(
+        layers=int(layers),
+        kv_heads=int(kv_heads),
+        head_dim=int(head_dim),
+        value_dim=int(value_dim) if value_dim else None,
+        source="GGUF metadata",
+    )
+
+
+def collect(args):
+    """Resolve model info into a plain dict used by both output formats."""
+    result = {"overhead_gib": args.overhead, "kv_type": args.kv_type}
+    if args.model:
+        info = parse_gguf(args.model)
+        shape = shape_from_gguf(info, args)
+        file_type = info.get("general.file_type")
+        result.update(
+            source="file",
+            path=info.path,
+            name=info.get("general.name"),
+            architecture=info.architecture,
+            gguf_version=info.version,
+            tensor_count=info.tensor_count,
+            quant=FILE_TYPE_NAMES.get(file_type),
+            context_length=info.arch_value("context_length"),
+            embedding_length=info.arch_value("embedding_length"),
+            head_count=info.arch_value("attention.head_count"),
+            # File size is the practical weights figure: it includes the
+            # tokenizer and metadata, which also end up in memory.
+            weights_bytes=info.file_size,
+            weights_note="file size (weights + tokenizer + metadata)",
+        )
+    elif args.params:
+        params = parse_params(args.params)
+        shape = preset_shape(params)
+        if args.layers:
+            shape.layers = args.layers
+        if args.kv_heads:
+            shape.kv_heads = args.kv_heads
+        if args.head_dim:
+            shape.head_dim = args.head_dim
+        result.update(
+            source="params",
+            params=params,
+            quant=args.quant.lower(),
+            weights_bytes=weights_bytes_from_params(params, args.quant),
+            weights_note=f"estimated from {args.params} params at "
+            f"{args.quant.lower()}",
+        )
+    else:
+        raise ValueError(
+            "give a .gguf file, or estimate without one: "
+            "gguffit --params 8b --quant q4_k_m --vram 12"
+        )
+
+    if args.contexts:
+        try:
+            contexts = [int(c) for c in args.contexts.split(",") if c.strip()]
+        except ValueError:
+            raise ValueError(
+                f"cannot parse --contexts '{args.contexts}' "
+                "(example: --contexts 4096,8192,32768)"
+            ) from None
+        if not contexts or any(c <= 0 for c in contexts):
+            raise ValueError("--contexts values must be positive integers")
+    else:
+        contexts = [c for c in STANDARD_CONTEXTS if c <= 131072]
+
+    overhead_bytes = args.overhead * GIB
+    rows = []
+    for ctx in contexts:
+        row = {"context": ctx}
+        for kv_type in ("f16", "q8_0", "q4_0"):
+            kv = kv_cache_bytes(shape, ctx, kv_type)
+            row[f"kv_{kv_type}_gib"] = round(gib(kv), 3)
+            row[f"total_{kv_type}_gib"] = round(
+                gib(result["weights_bytes"] + overhead_bytes + kv), 3
+            )
+        rows.append(row)
+
+    result.update(
+        shape={
+            "layers": shape.layers,
+            "kv_heads": shape.kv_heads,
+            "head_dim": shape.head_dim,
+            "value_dim": shape.value_dim,
+            "source": shape.source,
+        },
+        weights_gib=round(gib(result["weights_bytes"]), 3),
+        table=rows,
+    )
+
+    if args.vram:
+        vram_bytes = args.vram * GIB
+        raw_max = max_context(
+            result["weights_bytes"], overhead_bytes, vram_bytes, shape, args.kv_type
+        )
+        result["vram_gib"] = args.vram
+        result["max_context"] = raw_max
+        result["recommended_num_ctx"] = recommended_num_ctx(raw_max)
+        result["fits"] = raw_max > 0
+    return result
+
+
+def print_text(r):
+    if r["source"] == "file":
+        title = r.get("name") or r["path"]
+        print(title)
+        details = [f"file: {r['path']}"]
+        if r.get("architecture"):
+            details.append(f"architecture: {r['architecture']}")
+        if r.get("quant"):
+            details.append(f"quantization: {r['quant']}")
+        details.append(f"gguf version: {r['gguf_version']}")
+        details.append(f"tensors: {r['tensor_count']}")
+        if r.get("context_length"):
+            details.append(f"trained context: {r['context_length']}")
+        print("  " + ", ".join(details))
+    else:
+        print(f"estimate for {r['params'] / 1e9:g}B params, {r['quant']}")
+    shape = r["shape"]
+    print(
+        f"  layers: {shape['layers']}, kv heads: {shape['kv_heads']}, "
+        f"head dim: {shape['head_dim']} ({shape['source']})"
+    )
+    print(f"  weights: {r['weights_gib']:.2f} GiB ({r['weights_note']})")
+    print(f"  overhead reserve: {r['overhead_gib']:.2f} GiB")
+    print()
+    print(f"{'context':>9} {'KV f16':>9} {'total f16':>10} "
+          f"{'total q8_0':>11} {'total q4_0':>11}")
+    for row in r["table"]:
+        marker = ""
+        if "vram_gib" in r:
+            fits = row[f"total_{r['kv_type']}_gib"] <= r["vram_gib"]
+            marker = "  fits" if fits else "  over"
+        print(
+            f"{row['context']:>9} {row['kv_f16_gib']:>8.2f}G "
+            f"{row['total_f16_gib']:>9.2f}G {row['total_q8_0_gib']:>10.2f}G "
+            f"{row['total_q4_0_gib']:>10.2f}G{marker}"
+        )
+    if "vram_gib" in r:
+        print()
+        if r["fits"]:
+            print(
+                f"On {r['vram_gib']:g} GiB with {r['kv_type']} KV cache: "
+                f"max context ~{r['max_context']} tokens."
+            )
+            print(
+                f"Recommended Ollama num_ctx: {r['recommended_num_ctx']}"
+            )
+            if r["kv_type"] != "f16":
+                print(
+                    f"Note: {r['kv_type']} KV cache needs "
+                    f"OLLAMA_KV_CACHE_TYPE={r['kv_type']} (and flash "
+                    "attention enabled) in Ollama."
+                )
+        else:
+            print(
+                f"Weights + overhead alone exceed {r['vram_gib']:g} GiB; "
+                "this model will not fully fit. Use a smaller "
+                "quantization, a smaller model, or partial GPU offload."
+            )
+    print()
+    print("Estimate only: real usage varies with CUDA context, compute "
+          "buffers and fragmentation. Leave headroom.")
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        result = collect(args)
+    except (GGUFError, ValueError) as exc:
+        print(f"gguffit: error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        printable = {k: v for k, v in result.items() if k != "weights_bytes"}
+        print(json.dumps(printable, indent=2))
+    else:
+        print_text(result)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,270 @@
+import io
+import json
+import os
+import struct
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+
+from gguffit.calc import (
+    GIB,
+    ModelShape,
+    kv_cache_bytes,
+    max_context,
+    parse_params,
+    preset_shape,
+    recommended_num_ctx,
+    weights_bytes_from_params,
+)
+from gguffit.cli import main
+from gguffit.gguf import GGUFError, parse_gguf
+
+# GGUF metadata value types used by the synthetic builder below.
+U32, F32, BOOL, STRING, ARRAY, U64 = 4, 6, 7, 8, 9, 10
+
+
+def gguf_string(text):
+    raw = text.encode()
+    return struct.pack("<Q", len(raw)) + raw
+
+
+def build_gguf(path, metadata, version=3, tensor_count=291, magic=b"GGUF",
+               pad_bytes=0):
+    """Write a synthetic GGUF file: header + metadata, no tensor data."""
+    out = [magic, struct.pack("<IQQ", version, tensor_count, len(metadata))]
+    for key, (value_type, value) in metadata.items():
+        out.append(gguf_string(key))
+        out.append(struct.pack("<I", value_type))
+        if value_type == STRING:
+            out.append(gguf_string(value))
+        elif value_type == U32:
+            out.append(struct.pack("<I", value))
+        elif value_type == U64:
+            out.append(struct.pack("<Q", value))
+        elif value_type == F32:
+            out.append(struct.pack("<f", value))
+        elif value_type == BOOL:
+            out.append(struct.pack("<B", int(value)))
+        elif value_type == ARRAY:
+            elem_type, items = value
+            out.append(struct.pack("<IQ", elem_type, len(items)))
+            for item in items:
+                if elem_type == STRING:
+                    out.append(gguf_string(item))
+                elif elem_type == U32:
+                    out.append(struct.pack("<I", item))
+                else:
+                    raise AssertionError(elem_type)
+        else:
+            raise AssertionError(value_type)
+    out.append(b"\0" * pad_bytes)
+    with open(path, "wb") as fh:
+        fh.write(b"".join(out))
+
+
+def llama_8b_metadata():
+    return {
+        "general.architecture": (STRING, "llama"),
+        "general.name": (STRING, "Example 8B Instruct"),
+        "general.file_type": (U32, 15),  # Q4_K_M
+        "llama.context_length": (U32, 131072),
+        "llama.embedding_length": (U32, 4096),
+        "llama.block_count": (U32, 32),
+        "llama.attention.head_count": (U32, 32),
+        "llama.attention.head_count_kv": (U32, 8),
+        "llama.attention.layer_norm_rms_epsilon": (F32, 1e-5),
+        "tokenizer.ggml.model": (STRING, "gpt2"),
+        # A vocabulary-sized array: must be skipped, not stored.
+        "tokenizer.ggml.tokens": (ARRAY, (STRING, [f"tok{i}" for i in range(6000)])),
+        "tokenizer.ggml.token_type": (ARRAY, (U32, [1] * 6000)),
+    }
+
+
+class TempFileMixin:
+    def make_file(self, **kwargs):
+        fd, path = tempfile.mkstemp(suffix=".gguf")
+        os.close(fd)
+        self.addCleanup(os.unlink, path)
+        build_gguf(path, **kwargs)
+        return path
+
+
+class TestParseGGUF(TempFileMixin, unittest.TestCase):
+    def test_parses_header_and_metadata(self):
+        path = self.make_file(metadata=llama_8b_metadata())
+        info = parse_gguf(path)
+        self.assertEqual(info.version, 3)
+        self.assertEqual(info.tensor_count, 291)
+        self.assertEqual(info.architecture, "llama")
+        self.assertEqual(info.get("general.name"), "Example 8B Instruct")
+        self.assertEqual(info.arch_value("block_count"), 32)
+        self.assertEqual(info.arch_value("attention.head_count_kv"), 8)
+        self.assertEqual(info.arch_value("context_length"), 131072)
+        self.assertAlmostEqual(
+            info.arch_value("attention.layer_norm_rms_epsilon"), 1e-5, places=8
+        )
+
+    def test_large_arrays_are_skipped_not_stored(self):
+        path = self.make_file(metadata=llama_8b_metadata())
+        info = parse_gguf(path)
+        self.assertNotIn("tokenizer.ggml.tokens", info.metadata)
+        self.assertNotIn("tokenizer.ggml.token_type", info.metadata)
+        # Keys after the big arrays would still parse; here they are last,
+        # so just confirm the earlier keys survived.
+        self.assertEqual(info.get("tokenizer.ggml.model"), "gpt2")
+
+    def test_small_arrays_are_kept(self):
+        meta = {"general.architecture": (STRING, "llama"),
+                "llama.rope.dimension_sections": (ARRAY, (U32, [16, 24, 24, 0]))}
+        info = parse_gguf(self.make_file(metadata=meta))
+        self.assertEqual(info.arch_value("rope.dimension_sections"), [16, 24, 24, 0])
+
+    def test_invalid_magic(self):
+        path = self.make_file(metadata={}, magic=b"NOPE")
+        with self.assertRaisesRegex(GGUFError, "not a GGUF file"):
+            parse_gguf(path)
+
+    def test_truncated_file(self):
+        path = self.make_file(metadata=llama_8b_metadata())
+        with open(path, "r+b") as fh:
+            fh.truncate(40)
+        with self.assertRaisesRegex(GGUFError, "truncated or corrupt"):
+            parse_gguf(path)
+
+    def test_unsupported_version(self):
+        path = self.make_file(metadata={}, version=1)
+        with self.assertRaisesRegex(GGUFError, "unsupported GGUF version 1"):
+            parse_gguf(path)
+
+    def test_missing_file(self):
+        with self.assertRaisesRegex(GGUFError, "cannot read"):
+            parse_gguf("/nonexistent/model.gguf")
+
+    def test_tiny_file(self):
+        fd, path = tempfile.mkstemp()
+        os.write(fd, b"GGUF")
+        os.close(fd)
+        self.addCleanup(os.unlink, path)
+        with self.assertRaisesRegex(GGUFError, "too small"):
+            parse_gguf(path)
+
+
+class TestCalc(unittest.TestCase):
+    def setUp(self):
+        # 8B-class shape: 32 layers, 8 KV heads, head dim 128.
+        self.shape = ModelShape(layers=32, kv_heads=8, head_dim=128)
+
+    def test_kv_cache_f16_known_value(self):
+        # 2 * 32 * 8 * 128 * 8192 tokens * 2 bytes = exactly 1 GiB.
+        self.assertEqual(kv_cache_bytes(self.shape, 8192, "f16"), GIB)
+
+    def test_kv_cache_quantized_types(self):
+        self.assertAlmostEqual(
+            kv_cache_bytes(self.shape, 8192, "q8_0") / GIB, 0.53125
+        )
+        self.assertAlmostEqual(
+            kv_cache_bytes(self.shape, 8192, "q4_0") / GIB, 0.28125
+        )
+
+    def test_kv_cache_unknown_type(self):
+        with self.assertRaisesRegex(ValueError, "unknown KV type"):
+            kv_cache_bytes(self.shape, 8192, "q2_k")
+
+    def test_weights_from_params(self):
+        # 8e9 params at q4_k_m (4.85 bits/weight) = 4.85e9 bytes.
+        self.assertAlmostEqual(weights_bytes_from_params(8e9, "q4_k_m"), 4.85e9)
+        with self.assertRaisesRegex(ValueError, "unknown quantization"):
+            weights_bytes_from_params(8e9, "q9_z")
+
+    def test_parse_params(self):
+        self.assertEqual(parse_params("8b"), 8e9)
+        self.assertEqual(parse_params("7.6B"), 7.6e9)
+        self.assertEqual(parse_params("800m"), 800e6)
+        with self.assertRaises(ValueError):
+            parse_params("eight billion")
+
+    def test_preset_shape_8b(self):
+        shape = preset_shape(8e9)
+        self.assertEqual((shape.layers, shape.kv_heads, shape.head_dim), (32, 8, 128))
+
+    def test_max_context_and_recommendation(self):
+        weights = weights_bytes_from_params(8e9, "q4_k_m")
+        raw = max_context(weights, 0.5 * GIB, 12 * GIB, self.shape, "f16")
+        # Free for KV: 12 - 4.517 - 0.5 = ~6.98 GiB; f16 KV is 128 KiB/token.
+        self.assertTrue(32768 < raw < 65536)
+        self.assertEqual(recommended_num_ctx(raw), 32768)
+        raw_q8 = max_context(weights, 0.5 * GIB, 12 * GIB, self.shape, "q8_0")
+        self.assertEqual(recommended_num_ctx(raw_q8), 65536)
+
+    def test_max_context_weights_do_not_fit(self):
+        self.assertEqual(
+            max_context(20 * GIB, 0.5 * GIB, 12 * GIB, self.shape), 0
+        )
+        self.assertEqual(recommended_num_ctx(0), 0)
+        self.assertEqual(recommended_num_ctx(1500), 1280)
+
+
+class TestCLI(TempFileMixin, unittest.TestCase):
+    def run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_params_mode_json(self):
+        code, out, _ = self.run_cli(
+            ["--params", "8b", "--quant", "q4_k_m", "--vram", "12", "--json"]
+        )
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["recommended_num_ctx"], 32768)
+        self.assertTrue(data["fits"])
+        row_8k = next(r for r in data["table"] if r["context"] == 8192)
+        self.assertEqual(row_8k["kv_f16_gib"], 1.0)
+
+    def test_file_mode_text(self):
+        # Pad the synthetic file to a plausible weights size is wasteful;
+        # instead check the header-derived output lines.
+        path = self.make_file(metadata=llama_8b_metadata())
+        code, out, _ = self.run_cli([path, "--vram", "12"])
+        self.assertEqual(code, 0)
+        self.assertIn("Example 8B Instruct", out)
+        self.assertIn("quantization: q4_k_m", out)
+        self.assertIn("layers: 32, kv heads: 8, head dim: 128", out)
+        self.assertIn("Recommended Ollama num_ctx:", out)
+
+    def test_file_mode_q8_recommendation_note(self):
+        code, out, _ = self.run_cli(
+            ["--params", "8b", "--vram", "12", "--kv-type", "q8_0"]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("num_ctx: 65536", out)
+        self.assertIn("OLLAMA_KV_CACHE_TYPE=q8_0", out)
+
+    def test_invalid_file_is_clear_error(self):
+        path = self.make_file(metadata={}, magic=b"NOPE")
+        code, _, err = self.run_cli([path])
+        self.assertEqual(code, 2)
+        self.assertIn("not a GGUF file", err)
+
+    def test_no_input_is_clear_error(self):
+        code, _, err = self.run_cli([])
+        self.assertEqual(code, 2)
+        self.assertIn("--params 8b", err)
+
+    def test_missing_metadata_suggests_overrides(self):
+        path = self.make_file(
+            metadata={"general.architecture": (STRING, "llama")}
+        )
+        code, _, err = self.run_cli([path])
+        self.assertEqual(code, 2)
+        self.assertIn("--layers", err)
+        code, out, _ = self.run_cli(
+            [path, "--layers", "32", "--kv-heads", "8", "--head-dim", "128"]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("layers: 32", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

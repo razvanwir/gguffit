@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gguffit"
+version = "0.1.0"
+description = "Estimate VRAM for GGUF/Ollama models: weights + KV cache per context length"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+keywords = ["gguf", "ollama", "llama.cpp", "vram", "kv-cache"]
+dependencies = []
+
+[project.scripts]
+gguffit = "gguffit.cli:main"
+
+[tool.setuptools]
+packages = ["gguffit"]
