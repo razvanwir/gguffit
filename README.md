@@ -113,6 +113,14 @@ and pass roughly that figure.
 | `--reserve-gb GIB` | VRAM already used by the desktop / other apps, subtracted from the `--vram` budget before the fit and max-context calculation (default `0`). |
 | `--layers`, `--kv-heads`, `--head-dim` | Override the model shape (useful when metadata is missing or the preset is wrong for your model). |
 | `--json` | Machine-readable output. |
+| `--quiet` | One `key=value` verdict line instead of the table, e.g. `fits weights=4.52GiB kv=f16 vram=12GiB max_context=57205 recommended_num_ctx=32768`. Without `--vram` it reports the weights only. |
+
+For a script or a quick check, `--quiet` skips the table:
+
+```sh
+gguffit --params 8b --quant q4_k_m --vram 12 --quiet
+# fits weights=4.52GiB kv=f16 vram=12GiB max_context=57205 recommended_num_ctx=32768
+```
 
 ## How the estimate works
 

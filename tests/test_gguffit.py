@@ -17,7 +17,7 @@ from gguffit.calc import (
     weights_bytes_from_params,
 )
 from gguffit import __version__
-from gguffit.cli import main
+from gguffit.cli import main, table_rows
 from gguffit.gguf import GGUFError, parse_gguf
 
 # GGUF metadata value types used by the synthetic builder below.
@@ -330,7 +330,7 @@ class TestCLI(TempFileMixin, unittest.TestCase):
             self.assertIn("--reserve-gb", err)
 
     def test_version(self):
-        self.assertEqual(__version__, "0.2.0")
+        self.assertEqual(__version__, "0.3.0")
 
     def test_missing_metadata_suggests_overrides(self):
         path = self.make_file(
@@ -344,6 +344,44 @@ class TestCLI(TempFileMixin, unittest.TestCase):
         )
         self.assertEqual(code, 0)
         self.assertIn("layers: 32", out)
+
+
+class QuietAndTableTests(unittest.TestCase):
+    def run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_quiet_fits_one_line(self):
+        code, out, _ = self.run_cli(
+            ["--params", "8b", "--quant", "q4_k_m", "--vram", "12", "--quiet"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.strip().splitlines()), 1)
+        self.assertTrue(out.startswith("fits weights="), out)
+        self.assertIn("kv=f16", out)
+        self.assertIn("recommended_num_ctx=32768", out)
+
+    def test_quiet_over_and_no_vram(self):
+        code, out, _ = self.run_cli(
+            ["--params", "70b", "--quant", "q4_k_m", "--vram", "12", "--quiet"])
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith("over "), out)
+        self.assertIn("max_context=0", out)
+        code, out, _ = self.run_cli(["--params", "8b", "--quiet"])
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith("weights="), out)
+        self.assertNotIn("max_context", out)
+
+    def test_table_rows_match_kv_cache_bytes(self):
+        shape = ModelShape(layers=32, kv_heads=8, head_dim=128, value_dim=64)
+        weights, overhead = 5 * GIB, GIB // 2
+        for row in table_rows(shape, [2048, 32768], weights, overhead):
+            for kv_type in ("f16", "q8_0", "q4_0"):
+                kv = kv_cache_bytes(shape, row["context"], kv_type)
+                self.assertEqual(row[f"kv_{kv_type}_gib"], round(kv / GIB, 3))
+                self.assertEqual(row[f"total_{kv_type}_gib"],
+                                 round((weights + overhead + kv) / GIB, 3))
 
 
 if __name__ == "__main__":

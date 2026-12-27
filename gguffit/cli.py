@@ -88,6 +88,11 @@ def build_parser():
     parser.add_argument("--head-dim", type=int, help="override head dimension")
     parser.add_argument("--json", action="store_true", help="print JSON instead")
     parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="print one key=value verdict line instead of the table",
+    )
+    parser.add_argument(
         "--version", action="version", version=f"gguffit {__version__}"
     )
     return parser
@@ -122,6 +127,28 @@ def shape_from_gguf(info, args):
         value_dim=int(value_dim) if value_dim else None,
         source="GGUF metadata",
     )
+
+
+def table_rows(shape, contexts, weights_bytes, overhead_bytes):
+    """Context table rows, with the per-token KV cost computed once.
+
+    KV bytes are linear in context, so the shape math
+    (layers * kv_heads * kv_dims * bytes/elem) runs once per KV type
+    instead of once per (context, KV type) cell.
+    """
+    elems_per_token = shape.layers * shape.kv_heads * shape.kv_dims
+    per_token = {t: elems_per_token * KV_BYTES_PER_ELEM[t]
+                 for t in ("f16", "q8_0", "q4_0")}
+    base = weights_bytes + overhead_bytes
+    rows = []
+    for ctx in contexts:
+        row = {"context": ctx}
+        for kv_type, token_bytes in per_token.items():
+            kv = token_bytes * ctx
+            row[f"kv_{kv_type}_gib"] = round(gib(kv), 3)
+            row[f"total_{kv_type}_gib"] = round(gib(base + kv), 3)
+        rows.append(row)
+    return rows
 
 
 def collect(args):
@@ -190,16 +217,7 @@ def collect(args):
         contexts = [c for c in STANDARD_CONTEXTS if c <= 131072]
 
     overhead_bytes = args.overhead * GIB
-    rows = []
-    for ctx in contexts:
-        row = {"context": ctx}
-        for kv_type in ("f16", "q8_0", "q4_0"):
-            kv = kv_cache_bytes(shape, ctx, kv_type)
-            row[f"kv_{kv_type}_gib"] = round(gib(kv), 3)
-            row[f"total_{kv_type}_gib"] = round(
-                gib(result["weights_bytes"] + overhead_bytes + kv), 3
-            )
-        rows.append(row)
+    rows = table_rows(shape, contexts, result["weights_bytes"], overhead_bytes)
 
     result.update(
         shape={
@@ -314,6 +332,19 @@ def print_text(r):
           "buffers and fragmentation. Leave headroom.")
 
 
+def print_quiet(r):
+    """One parseable verdict line: fits/over, or weights without a budget."""
+    parts = [f"weights={r['weights_gib']:.2f}GiB", f"kv={r['kv_type']}"]
+    if "vram_gib" in r:
+        parts.insert(0, "fits" if r["fits"] else "over")
+        parts.append(f"vram={r['vram_gib']:g}GiB")
+        if r.get("reserve_gib"):
+            parts.append(f"usable={r['usable_vram_gib']:g}GiB")
+        parts.append(f"max_context={r['max_context']}")
+        parts.append(f"recommended_num_ctx={r['recommended_num_ctx']}")
+    print(" ".join(parts))
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
@@ -324,6 +355,8 @@ def main(argv=None):
     if args.json:
         printable = {k: v for k, v in result.items() if k != "weights_bytes"}
         print(json.dumps(printable, indent=2))
+    elif args.quiet:
+        print_quiet(result)
     else:
         print_text(result)
     return 0
