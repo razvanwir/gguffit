@@ -77,6 +77,29 @@ gguffit --params 8b --quant q4_k_m --vram 12 --kv-type q8_0
 In Ollama, a quantized KV cache needs flash attention and
 `OLLAMA_KV_CACHE_TYPE=q8_0` (or `q4_0`) set in the environment.
 
+### Reserving VRAM for the desktop
+
+The card is rarely empty when you load a model: the desktop, a browser
+and other apps already hold some VRAM. `--reserve-gb` subtracts that
+amount from the `--vram` budget before the fit check and the
+max-context calculation, so the recommendation is for the VRAM that is
+actually free:
+
+```sh
+gguffit --params 8b --quant q4_k_m --vram 12 --reserve-gb 1.5
+#   desktop reserve: 1.50 GiB (subtracted from the VRAM budget)
+# On 12 GiB (10.5 GiB usable after the 1.5 GiB desktop reserve) with f16 KV cache: max context ~44917 tokens.
+# Recommended Ollama num_ctx: 32768
+```
+
+The table totals are unchanged — they are what the model itself needs;
+only the `fits`/`over` markers and the recommendation use the reduced
+budget. JSON output reports both figures as `reserve_gib` and
+`usable_vram_gib`. This is separate from `--overhead`, which covers the
+model runtime's own CUDA context and compute buffers. Check your
+current desktop usage with `nvidia-smi` (or your driver's equivalent)
+and pass roughly that figure.
+
 ## Options
 
 | Option | Meaning |
@@ -87,6 +110,7 @@ In Ollama, a quantized KV cache needs flash attention and
 | `--kv-type f16\|q8_0\|q4_0` | KV cache type for the recommendation (default `f16`). The table always shows all three totals. |
 | `--contexts 4096,8192,32768` | Context lengths shown in the table. |
 | `--overhead GIB` | VRAM reserved for CUDA context and compute buffers (default `0.5`). |
+| `--reserve-gb GIB` | VRAM already used by the desktop / other apps, subtracted from the `--vram` budget before the fit and max-context calculation (default `0`). |
 | `--layers`, `--kv-heads`, `--head-dim` | Override the model shape (useful when metadata is missing or the preset is wrong for your model). |
 | `--json` | Machine-readable output. |
 
@@ -115,6 +139,8 @@ This is an estimate, not a measurement:
 - Real usage also includes the CUDA context, compute buffers and memory
   fragmentation. The `--overhead` reserve (0.5 GiB by default) covers
   typical values, but runtimes and drivers differ. Leave headroom.
+  VRAM held by the desktop and other apps is not counted unless you
+  pass it via `--reserve-gb`.
 - Vision projectors, LoRA adapters, multiple parallel sequences
   (`OLLAMA_NUM_PARALLEL` > 1 multiplies the KV cache) and speculative
   decoding draft models are not counted.

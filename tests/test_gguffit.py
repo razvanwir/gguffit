@@ -16,6 +16,7 @@ from gguffit.calc import (
     recommended_num_ctx,
     weights_bytes_from_params,
 )
+from gguffit import __version__
 from gguffit.cli import main
 from gguffit.gguf import GGUFError, parse_gguf
 
@@ -251,6 +252,85 @@ class TestCLI(TempFileMixin, unittest.TestCase):
         code, _, err = self.run_cli([])
         self.assertEqual(code, 2)
         self.assertIn("--params 8b", err)
+
+    def test_reserve_gb_json_reduces_usable_budget(self):
+        base = ["--params", "8b", "--quant", "q4_k_m", "--vram", "12", "--json"]
+        code, out, _ = self.run_cli(base)
+        self.assertEqual(code, 0)
+        baseline = json.loads(out)
+        code, out, _ = self.run_cli(base + ["--reserve-gb", "1.5"])
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["reserve_gib"], 1.5)
+        self.assertEqual(data["vram_gib"], 12)
+        self.assertEqual(data["usable_vram_gib"], 10.5)
+        # f16 KV for this shape is 128 KiB/token, so reserving 1.5 GiB
+        # costs exactly 12288 tokens of max context.
+        self.assertEqual(baseline["max_context"] - data["max_context"], 12288)
+        self.assertEqual(data["recommended_num_ctx"], 32768)
+        # The reserve comes off the budget, not into the model totals.
+        self.assertEqual(data["table"], baseline["table"])
+        # A larger reserve pushes the recommendation down a step.
+        code, out, _ = self.run_cli(base + ["--reserve-gb", "4"])
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["usable_vram_gib"], 8)
+        self.assertEqual(data["recommended_num_ctx"], 16384)
+
+    def test_reserve_gb_text_and_table_marker(self):
+        code, out, _ = self.run_cli(
+            ["--params", "8b", "--vram", "12", "--reserve-gb", "3.5"]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("desktop reserve: 3.50 GiB", out)
+        self.assertIn("8.5 GiB usable after the 3.5 GiB desktop reserve", out)
+        lines = {line.split()[0]: line for line in out.splitlines()
+                 if line.split() and line.split()[0].isdigit()}
+        # 32768 total is 9.02 GiB: fits 12 GiB, but not the 8.5 GiB usable.
+        self.assertTrue(lines["32768"].endswith("over"))
+        self.assertTrue(lines["16384"].endswith("fits"))
+
+    def test_reserve_gb_defaults_to_zero(self):
+        code, out, _ = self.run_cli(
+            ["--params", "8b", "--vram", "12", "--json"]
+        )
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["reserve_gib"], 0.0)
+        self.assertEqual(data["usable_vram_gib"], data["vram_gib"])
+        code, out, _ = self.run_cli(["--params", "8b", "--vram", "12"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("desktop reserve", out)
+
+    def test_reserve_gb_exceeding_vram_does_not_fit(self):
+        code, out, _ = self.run_cli(
+            ["--params", "8b", "--vram", "12", "--reserve-gb", "20", "--json"]
+        )
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["usable_vram_gib"], 0)
+        self.assertFalse(data["fits"])
+        self.assertEqual(data["max_context"], 0)
+        self.assertEqual(data["recommended_num_ctx"], 0)
+        code, out, _ = self.run_cli(
+            ["--params", "8b", "--vram", "12", "--reserve-gb", "20"]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn(
+            "0 GiB usable VRAM (12 GiB minus the 20 GiB desktop reserve)", out
+        )
+        self.assertIn("will not fully fit", out)
+
+    def test_reserve_gb_invalid_values_are_clear_errors(self):
+        for value in ("-1", "nan", "inf"):
+            code, _, err = self.run_cli(
+                ["--params", "8b", "--vram", "12", "--reserve-gb", value]
+            )
+            self.assertEqual(code, 2, value)
+            self.assertIn("--reserve-gb", err)
+
+    def test_version(self):
+        self.assertEqual(__version__, "0.2.0")
 
     def test_missing_metadata_suggests_overrides(self):
         path = self.make_file(

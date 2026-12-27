@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 
 from . import __version__
@@ -73,6 +74,15 @@ def build_parser():
         help="extra VRAM reserved for CUDA context and compute buffers "
         f"(default: {DEFAULT_OVERHEAD_GIB} GiB)",
     )
+    parser.add_argument(
+        "--reserve-gb",
+        type=float,
+        default=0.0,
+        metavar="GIB",
+        help="VRAM already used by the desktop / other apps, in GiB; "
+        "subtracted from the --vram budget before the fit and "
+        "max-context calculation (default: 0)",
+    )
     parser.add_argument("--layers", type=int, help="override layer (block) count")
     parser.add_argument("--kv-heads", type=int, help="override KV head count")
     parser.add_argument("--head-dim", type=int, help="override head dimension")
@@ -116,7 +126,13 @@ def shape_from_gguf(info, args):
 
 def collect(args):
     """Resolve model info into a plain dict used by both output formats."""
-    result = {"overhead_gib": args.overhead, "kv_type": args.kv_type}
+    if not math.isfinite(args.reserve_gb) or args.reserve_gb < 0:
+        raise ValueError("--reserve-gb must be a non-negative number of GiB")
+    result = {
+        "overhead_gib": args.overhead,
+        "reserve_gib": args.reserve_gb,
+        "kv_type": args.kv_type,
+    }
     if args.model:
         info = parse_gguf(args.model)
         shape = shape_from_gguf(info, args)
@@ -198,11 +214,18 @@ def collect(args):
     )
 
     if args.vram:
-        vram_bytes = args.vram * GIB
+        # The reserve is VRAM the desktop / other apps already hold, so it
+        # comes off the budget; the model totals in the table are unchanged.
+        usable_gib = max(args.vram - args.reserve_gb, 0.0)
         raw_max = max_context(
-            result["weights_bytes"], overhead_bytes, vram_bytes, shape, args.kv_type
+            result["weights_bytes"],
+            overhead_bytes,
+            usable_gib * GIB,
+            shape,
+            args.kv_type,
         )
         result["vram_gib"] = args.vram
+        result["usable_vram_gib"] = round(usable_gib, 3)
         result["max_context"] = raw_max
         result["recommended_num_ctx"] = recommended_num_ctx(raw_max)
         result["fits"] = raw_max > 0
@@ -232,13 +255,18 @@ def print_text(r):
     )
     print(f"  weights: {r['weights_gib']:.2f} GiB ({r['weights_note']})")
     print(f"  overhead reserve: {r['overhead_gib']:.2f} GiB")
+    if r.get("reserve_gib"):
+        print(
+            f"  desktop reserve: {r['reserve_gib']:.2f} GiB "
+            "(subtracted from the VRAM budget)"
+        )
     print()
     print(f"{'context':>9} {'KV f16':>9} {'total f16':>10} "
           f"{'total q8_0':>11} {'total q4_0':>11}")
     for row in r["table"]:
         marker = ""
         if "vram_gib" in r:
-            fits = row[f"total_{r['kv_type']}_gib"] <= r["vram_gib"]
+            fits = row[f"total_{r['kv_type']}_gib"] <= r["usable_vram_gib"]
             marker = "  fits" if fits else "  over"
         print(
             f"{row['context']:>9} {row['kv_f16_gib']:>8.2f}G "
@@ -248,8 +276,14 @@ def print_text(r):
     if "vram_gib" in r:
         print()
         if r["fits"]:
+            budget = f"{r['vram_gib']:g} GiB"
+            if r.get("reserve_gib"):
+                budget += (
+                    f" ({r['usable_vram_gib']:g} GiB usable after the "
+                    f"{r['reserve_gib']:g} GiB desktop reserve)"
+                )
             print(
-                f"On {r['vram_gib']:g} GiB with {r['kv_type']} KV cache: "
+                f"On {budget} with {r['kv_type']} KV cache: "
                 f"max context ~{r['max_context']} tokens."
             )
             print(
@@ -262,8 +296,16 @@ def print_text(r):
                     "attention enabled) in Ollama."
                 )
         else:
+            if r.get("reserve_gib"):
+                budget = (
+                    f"the {r['usable_vram_gib']:g} GiB usable VRAM "
+                    f"({r['vram_gib']:g} GiB minus the "
+                    f"{r['reserve_gib']:g} GiB desktop reserve)"
+                )
+            else:
+                budget = f"{r['vram_gib']:g} GiB"
             print(
-                f"Weights + overhead alone exceed {r['vram_gib']:g} GiB; "
+                f"Weights + overhead alone exceed {budget}; "
                 "this model will not fully fit. Use a smaller "
                 "quantization, a smaller model, or partial GPU offload."
             )
