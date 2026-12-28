@@ -14,12 +14,20 @@ Python 3.9+, standard library only. No dependencies.
 ## Install
 
 ```sh
+pipx install git+https://github.com/razvanwir/gguffit.git
+gguffit --params 8b --quant q4_k_m --vram 12
+```
+
+Or from a clone:
+
+```sh
 git clone https://github.com/razvanwir/gguffit.git
 cd gguffit
 pip install .
 ```
 
 Or just run it from the repo: `python3 -m gguffit ...`
+(on Windows, `py -m gguffit ...`).
 
 ## Usage
 
@@ -63,6 +71,11 @@ estimate for 8B params, q4_k_m
 On 12 GiB with f16 KV cache: max context ~57205 tokens.
 Recommended Ollama num_ctx: 32768
 ```
+
+The `fits`/`over` marker in the table refers to the selected
+`--kv-type` (f16 by default), not to every column: at 65536 the
+q8_0/q4_0 totals fit in 12 GiB while the f16 total does not, so the
+row still says `over`.
 
 So an 8B Q4_K_M model on a 12 GB card: 32k context fits comfortably with
 the default f16 KV cache. 64k does not — but with a quantized KV cache
@@ -158,6 +171,22 @@ This is an estimate, not a measurement:
   is right for it.
 - If the weights alone exceed the budget, gguffit says so; partial GPU
   offload math is out of scope.
+
+## Known issues
+
+- Split GGUF files (`model-00001-of-00003.gguf`, ...) are not
+  summed: point gguffit at one shard and the weights figure is that
+  shard only. Add the shard sizes yourself, or use `--params`.
+- Architectures whose KV cache is not plain per-layer K+V are
+  estimated with the standard formula and will be wrong, usually
+  high: MLA (DeepSeek-style latent attention), hybrid SSM/attention
+  models, and sliding-window models at long context (also listed
+  under Honest limits).
+- MoE models are counted as if all experts live in VRAM. Runtimes
+  that offload inactive experts to RAM will use less.
+- Not yet tested against a real multi-GB GGUF from every major
+  architecture family; the parser is tested on synthetic GGUF files
+  built in the test suite.
 
 ## Tests
 

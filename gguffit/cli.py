@@ -100,7 +100,13 @@ def build_parser():
 
 def shape_from_gguf(info, args):
     layers = args.layers or info.arch_value("block_count")
-    kv_heads = args.kv_heads or info.arch_value("attention.head_count_kv")
+    # Some GGUFs omit head_count_kv when it equals head_count (plain
+    # multi-head attention); fall back to that instead of erroring.
+    kv_heads = (
+        args.kv_heads
+        or info.arch_value("attention.head_count_kv")
+        or info.arch_value("attention.head_count")
+    )
     head_count = info.arch_value("attention.head_count")
     embedding = info.arch_value("embedding_length")
     head_dim = args.head_dim or info.arch_value("attention.key_length")
@@ -155,6 +161,21 @@ def collect(args):
     """Resolve model info into a plain dict used by both output formats."""
     if not math.isfinite(args.reserve_gb) or args.reserve_gb < 0:
         raise ValueError("--reserve-gb must be a non-negative number of GiB")
+    if args.vram is not None and (not math.isfinite(args.vram) or args.vram <= 0):
+        raise ValueError("--vram must be a positive number of GiB")
+    if not math.isfinite(args.overhead) or args.overhead < 0:
+        raise ValueError("--overhead must be a non-negative number of GiB")
+    for flag, value in (("--layers", args.layers),
+                        ("--kv-heads", args.kv_heads),
+                        ("--head-dim", args.head_dim)):
+        if value is not None and value <= 0:
+            raise ValueError(f"{flag} must be a positive integer")
+    if args.model and args.params:
+        raise ValueError(
+            "give either a .gguf file or --params, not both "
+            "(the file would silently win and --params/--quant be ignored)")
+    if args.json and args.quiet:
+        raise ValueError("--json and --quiet cannot be combined")
     result = {
         "overhead_gib": args.overhead,
         "reserve_gib": args.reserve_gb,
@@ -213,6 +234,7 @@ def collect(args):
             ) from None
         if not contexts or any(c <= 0 for c in contexts):
             raise ValueError("--contexts values must be positive integers")
+        contexts = sorted(set(contexts))
     else:
         contexts = [c for c in STANDARD_CONTEXTS if c <= 131072]
 
@@ -245,7 +267,12 @@ def collect(args):
         result["vram_gib"] = args.vram
         result["usable_vram_gib"] = round(usable_gib, 3)
         result["max_context"] = raw_max
-        result["recommended_num_ctx"] = recommended_num_ctx(raw_max)
+        # Never recommend beyond the context the model was trained
+        # for, even when VRAM would allow more.
+        trained = result.get("context_length")
+        cap = trained if isinstance(trained, int) and trained > 0 else None
+        result["recommended_num_ctx"] = recommended_num_ctx(
+            min(raw_max, cap) if cap else raw_max)
         result["fits"] = raw_max > 0
     return result
 

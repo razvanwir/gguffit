@@ -329,8 +329,32 @@ class TestCLI(TempFileMixin, unittest.TestCase):
             self.assertEqual(code, 2, value)
             self.assertIn("--reserve-gb", err)
 
+    def test_invalid_numbers_are_clear_errors(self):
+        # Regressions: negative/NaN VRAM, negative layers and negative
+        # overhead used to produce nonsense verdicts (or a raw
+        # "cannot convert float NaN" message) instead of an error.
+        for argv in (
+            ["--params", "8b", "--vram", "-1"],
+            ["--params", "8b", "--vram", "0"],
+            ["--params", "8b", "--vram", "nan"],
+            ["--params", "8b", "--vram", "inf"],
+            ["--params", "8b", "--layers", "-2", "--vram", "12"],
+            ["--params", "8b", "--kv-heads", "0"],
+            ["--params", "8b", "--overhead", "-100", "--vram", "12"],
+            ["--params", "8b", "--json", "--quiet"],
+        ):
+            code, _, err = self.run_cli(argv)
+            self.assertEqual(code, 2, argv)
+            self.assertIn("gguffit: error:", err)
+
+    def test_model_and_params_together_is_an_error(self):
+        path = self.make_file(metadata={})
+        code, _, err = self.run_cli([path, "--params", "8b"])
+        self.assertEqual(code, 2)
+        self.assertIn("not both", err)
+
     def test_version(self):
-        self.assertEqual(__version__, "0.3.0")
+        self.assertEqual(__version__, "0.3.1")
 
     def test_missing_metadata_suggests_overrides(self):
         path = self.make_file(
