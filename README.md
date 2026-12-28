@@ -15,7 +15,6 @@ Python 3.9+, standard library only. No dependencies.
 
 ```sh
 pipx install git+https://github.com/razvanwir/gguffit.git
-gguffit --params 8b --quant q4_k_m --vram 12
 ```
 
 Or from a clone:
