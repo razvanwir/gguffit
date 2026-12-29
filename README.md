@@ -44,6 +44,12 @@ gguffit model.gguf --vram 12
 Weights are taken from the file size, which includes the tokenizer and
 metadata — that is what actually ends up in memory.
 
+Split models (`model-00001-of-00003.gguf`, `model-00002-of-00003.gguf`,
+...) work too: point gguffit at any shard and it sums the sizes of all
+shards in the same directory, reading the metadata from the first
+shard. If a shard is missing, it errors and names the missing file
+instead of estimating from a partial set.
+
 ### Without a file
 
 Estimate from parameter count and quantization, before downloading:
@@ -173,9 +179,6 @@ This is an estimate, not a measurement:
 
 ## Known issues
 
-- Split GGUF files (`model-00001-of-00003.gguf`, ...) are not
-  summed: point gguffit at one shard and the weights figure is that
-  shard only. Add the shard sizes yourself, or use `--params`.
 - Architectures whose KV cache is not plain per-layer K+V are
   estimated with the standard formula and will be wrong, usually
   high: MLA (DeepSeek-style latent attention), hybrid SSM/attention

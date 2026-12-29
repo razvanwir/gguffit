@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 
 from . import __version__
@@ -22,7 +23,7 @@ from .calc import (
     weights_bytes_from_params,
     FILE_TYPE_NAMES,
 )
-from .gguf import GGUFError, parse_gguf
+from .gguf import GGUFError, parse_gguf, split_shard_paths
 
 DEFAULT_OVERHEAD_GIB = 0.5
 
@@ -182,24 +183,59 @@ def collect(args):
         "kv_type": args.kv_type,
     }
     if args.model:
-        info = parse_gguf(args.model)
+        # Split GGUF (model-00001-of-00003.gguf, ...): sum every shard,
+        # whichever one was given. Only the first shard carries the
+        # general metadata, so that is the one parsed. A missing shard
+        # is an error, never a partial weights figure.
+        shards = split_shard_paths(args.model)
+        info = parse_gguf(shards[0] if shards else args.model)
         shape = shape_from_gguf(info, args)
         file_type = info.get("general.file_type")
+        # File size is the practical weights figure: it includes the
+        # tokenizer and metadata, which also end up in memory.
+        weights_bytes = info.file_size
+        weights_note = "file size (weights + tokenizer + metadata)"
+        tensor_count = info.tensor_count
+        if shards:
+            declared = info.get("split.count")
+            if isinstance(declared, int) and declared != len(shards):
+                raise GGUFError(
+                    f"split metadata in '{shards[0]}' says {declared} "
+                    f"shards, but the file name says {len(shards)}; "
+                    "the shards do not belong to the same set"
+                )
+            try:
+                weights_bytes = sum(os.path.getsize(p) for p in shards)
+            except OSError as exc:
+                raise GGUFError(
+                    f"cannot read a split shard: {exc.strerror or exc}"
+                ) from exc
+            weights_note = (
+                "sum of all shards (weights + tokenizer + metadata)"
+            )
+            # The first shard's header counts only its own tensors; the
+            # split metadata carries the total for the whole model.
+            total_tensors = info.get("split.tensors.count")
+            if isinstance(total_tensors, int) and total_tensors > 0:
+                tensor_count = total_tensors
+            result["split"] = {
+                "shard_count": len(shards),
+                "shards": shards,
+                "total_bytes": weights_bytes,
+            }
         result.update(
             source="file",
-            path=info.path,
+            path=args.model,
             name=info.get("general.name"),
             architecture=info.architecture,
             gguf_version=info.version,
-            tensor_count=info.tensor_count,
+            tensor_count=tensor_count,
             quant=FILE_TYPE_NAMES.get(file_type),
             context_length=info.arch_value("context_length"),
             embedding_length=info.arch_value("embedding_length"),
             head_count=info.arch_value("attention.head_count"),
-            # File size is the practical weights figure: it includes the
-            # tokenizer and metadata, which also end up in memory.
-            weights_bytes=info.file_size,
-            weights_note="file size (weights + tokenizer + metadata)",
+            weights_bytes=weights_bytes,
+            weights_note=weights_note,
         )
     elif args.params:
         params = parse_params(args.params)
@@ -288,6 +324,8 @@ def print_text(r):
             details.append(f"quantization: {r['quant']}")
         details.append(f"gguf version: {r['gguf_version']}")
         details.append(f"tensors: {r['tensor_count']}")
+        if r.get("split"):
+            details.append(f"split: {r['split']['shard_count']} shards")
         if r.get("context_length"):
             details.append(f"trained context: {r['context_length']}")
         print("  " + ", ".join(details))

@@ -18,7 +18,7 @@ from gguffit.calc import (
 )
 from gguffit import __version__
 from gguffit.cli import main, table_rows
-from gguffit.gguf import GGUFError, parse_gguf
+from gguffit.gguf import GGUFError, parse_gguf, split_shard_paths
 
 # GGUF metadata value types used by the synthetic builder below.
 U32, F32, BOOL, STRING, ARRAY, U64 = 4, 6, 7, 8, 9, 10
@@ -354,7 +354,7 @@ class TestCLI(TempFileMixin, unittest.TestCase):
         self.assertIn("not both", err)
 
     def test_version(self):
-        self.assertEqual(__version__, "0.3.1")
+        self.assertEqual(__version__, "0.4.0")
 
     def test_missing_metadata_suggests_overrides(self):
         path = self.make_file(
@@ -368,6 +368,126 @@ class TestCLI(TempFileMixin, unittest.TestCase):
         )
         self.assertEqual(code, 0)
         self.assertIn("layers: 32", out)
+
+
+class TestSplitGGUF(unittest.TestCase):
+    """Split sets (model-00001-of-00003.gguf, ...): all shards summed.
+
+    Only the first shard carries the general metadata, as in a real
+    gguf-split set; the later shards get minimal split metadata only.
+    """
+
+    # Distinct shard sizes (MiB), large enough that the summed weights
+    # figure differs from any single shard at 3-decimal GiB rounding.
+    SHARD_MIB = (10, 20, 30)
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(self._cleanup)
+        self.shards = [
+            os.path.join(self.dir, f"model-{i:05d}-of-00003.gguf")
+            for i in (1, 2, 3)
+        ]
+        first_meta = llama_8b_metadata()
+        first_meta["split.no"] = (U32, 0)
+        first_meta["split.count"] = (U32, 3)
+        first_meta["split.tensors.count"] = (U32, 291)
+        build_gguf(self.shards[0], metadata=first_meta, tensor_count=100)
+        for i, path in enumerate(self.shards[1:], start=1):
+            build_gguf(
+                path,
+                metadata={"split.no": (U32, i), "split.count": (U32, 3)},
+                tensor_count=95,
+            )
+        for path, mib in zip(self.shards, self.SHARD_MIB):
+            with open(path, "r+b") as fh:
+                fh.truncate(mib * 1024 * 1024)
+        self.total_bytes = sum(self.SHARD_MIB) * 1024 * 1024
+
+    def _cleanup(self):
+        for name in os.listdir(self.dir):
+            os.unlink(os.path.join(self.dir, name))
+        os.rmdir(self.dir)
+
+    def run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_split_shards_are_summed(self):
+        code, out, _ = self.run_cli([self.shards[0], "--vram", "12", "--json"])
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["split"]["shard_count"], 3)
+        self.assertEqual(data["split"]["shards"], self.shards)
+        self.assertEqual(data["split"]["total_bytes"], self.total_bytes)
+        self.assertEqual(
+            data["weights_gib"], round(self.total_bytes / GIB, 3)
+        )
+        # Tensor total comes from split metadata, not shard 1's header.
+        self.assertEqual(data["tensor_count"], 291)
+        code, out, _ = self.run_cli([self.shards[0], "--vram", "12"])
+        self.assertEqual(code, 0)
+        self.assertIn("split: 3 shards", out)
+        self.assertIn("sum of all shards", out)
+
+    def test_second_shard_still_sums_all_and_reads_first_metadata(self):
+        # Shard 2 alone has no architecture/shape metadata; the report
+        # must come from shard 1 and still count every shard.
+        code, out, _ = self.run_cli([self.shards[1], "--vram", "12", "--json"])
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["path"], self.shards[1])
+        self.assertEqual(data["name"], "Example 8B Instruct")
+        self.assertEqual(data["architecture"], "llama")
+        self.assertEqual(data["split"]["total_bytes"], self.total_bytes)
+        self.assertEqual(
+            data["weights_gib"], round(self.total_bytes / GIB, 3)
+        )
+
+    def test_missing_shard_is_a_clean_error(self):
+        os.unlink(self.shards[2])
+        code, out, err = self.run_cli([self.shards[0], "--vram", "12"])
+        self.assertEqual(code, 2)
+        self.assertIn("missing shard", err)
+        self.assertIn("model-00003-of-00003.gguf", err)
+        self.assertNotIn("weights:", out)
+
+    def test_missing_first_shard_is_a_clean_error(self):
+        os.unlink(self.shards[0])
+        code, _, err = self.run_cli([self.shards[1], "--vram", "12"])
+        self.assertEqual(code, 2)
+        self.assertIn("model-00001-of-00003.gguf", err)
+
+    def test_invalid_shard_number_is_a_clean_error(self):
+        path = os.path.join(self.dir, "model-00004-of-00003.gguf")
+        build_gguf(path, metadata=llama_8b_metadata())
+        code, _, err = self.run_cli([path])
+        self.assertEqual(code, 2)
+        self.assertIn("not a valid shard number", err)
+
+    def test_non_split_file_is_unchanged(self):
+        path = os.path.join(self.dir, "model.gguf")
+        build_gguf(path, metadata=llama_8b_metadata())
+        with open(path, "r+b") as fh:
+            fh.truncate(10 * 1024 * 1024)
+        self.assertIsNone(split_shard_paths(path))
+        self.assertIsNone(
+            split_shard_paths(os.path.join(self.dir, "model-1-of-3.gguf"))
+        )
+        code, out, _ = self.run_cli([path, "--vram", "12", "--json"])
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertNotIn("split", data)
+        self.assertEqual(
+            data["weights_gib"], round(10 * 1024 * 1024 / GIB, 3)
+        )
+        self.assertEqual(data["tensor_count"], 291)
+        code, out, _ = self.run_cli([path, "--vram", "12"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("split:", out)
+        self.assertIn("file size (weights + tokenizer + metadata)", out)
 
 
 class QuietAndTableTests(unittest.TestCase):

@@ -8,6 +8,7 @@ seeking, not stored.
 from __future__ import annotations
 
 import os
+import re
 import struct
 from dataclasses import dataclass, field
 
@@ -43,6 +44,58 @@ _STORE_ARRAY_LIMIT = 4096
 
 class GGUFError(Exception):
     """Raised when a file is not a readable GGUF file."""
+
+
+# Split GGUF naming, as written by llama.cpp's gguf-split:
+# "<name>-00001-of-00003.gguf", "<name>-00002-of-00003.gguf", ...
+_SPLIT_NAME = re.compile(
+    r"^(?P<prefix>.+)-(?P<index>\d{5})-of-(?P<count>\d{5})(?P<ext>\.gguf)$",
+    re.IGNORECASE,
+)
+
+
+def split_shard_paths(path):
+    """All shard paths of a split GGUF, in order, or None if not split.
+
+    A file is split when its name matches "<name>-NNNNN-of-NNNNN.gguf";
+    the sibling shards must sit in the same directory. Raises GGUFError
+    when the shard number is out of range or any shard is missing, so a
+    partial set is never silently treated as the whole model.
+
+    In a split set only the first shard carries the general metadata
+    (architecture, tokenizer, ...); later shards hold their own tensors
+    plus minimal split metadata. Callers should therefore read metadata
+    from the first path returned here, whichever shard was given.
+    """
+    directory, name = os.path.split(str(path))
+    match = _SPLIT_NAME.match(name)
+    if not match:
+        return None
+    index = int(match.group("index"))
+    count = int(match.group("count"))
+    if count < 1 or not 1 <= index <= count:
+        raise GGUFError(
+            f"'{path}' looks like a split GGUF shard, but shard "
+            f"{index} of {count} is not a valid shard number"
+        )
+    paths = [
+        os.path.join(
+            directory,
+            f"{match.group('prefix')}-{i:05d}-of-{count:05d}"
+            f"{match.group('ext')}",
+        )
+        for i in range(1, count + 1)
+    ]
+    missing = [p for p in paths if not os.path.isfile(p)]
+    if missing:
+        shown = ", ".join(missing[:10])
+        if len(missing) > 10:
+            shown += f", and {len(missing) - 10} more"
+        raise GGUFError(
+            f"split GGUF is incomplete; missing shard(s): {shown}. "
+            "All shards must be in the same directory."
+        )
+    return paths
 
 
 @dataclass
